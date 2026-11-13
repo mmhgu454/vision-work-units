@@ -5,6 +5,9 @@
 1. 這個模型要多少算力（TOPS）
 2. 在這台電腦上實際跑多快
 
+> **這裡所有實測都是直接用 `.pth` 在 PyTorch 裡跑的，沒有轉成 ONNX 或 TensorRT。**
+> 轉成 TensorRT 會更快；Orin 上的推估則是以 TensorRT FP16 為前提，在 Orin 上直接用 `.pth` 跑會慢很多。
+
 > 類別數不影響這些數字：分類 head 只佔一點點。實測 91 類 78.53 GFLOPs、4 類 78.46 GFLOPs，差 0.09%。
 > 等滅火器權重訓練好，換上去數字幾乎一樣。
 
@@ -50,7 +53,9 @@ $PY fire_ext_live/bench.py --peak-tops 100      # 填硬體標稱 TOPS，順便�
 
 ### 這台（gt-1，RTX 5060 Laptop）的結果
 
-2026-11-13 量的，batch 1，D435 彩色 1920x1080，200 次平均（筆電每次量會差 10~15%）：
+2026-11-13 量的，**`.pth` + PyTorch（沒有轉 ONNX / TensorRT）**，batch 1，D435 彩色 1920x1080，
+200 次平均（筆電每次量會差 10~15%）。jit 是 rfdetr 的 `optimize_for_inference()`（`torch.jit.trace`），
+還是在 PyTorch 裡跑。轉成 TensorRT 會更快：
 
 | 跑法 | 只算模型 | rfdetr 原本的 predict() | 快速 predict（live.py 用這個） |
 |---|---|---|---|
@@ -90,6 +95,9 @@ Medium、1080p@30 FPS、TensorRT FP16 時預估的 GPU 負載：
 44 FPS（含他們整條推論流程的額外開銷）依 GPU 規模換算。**真正的數字一定要在機器上實測。**
 
 ### 目標機種：Orin Nano 8GB，三種大小比較（目標：負載 < 70%）
+
+> **前提：已經轉成 TensorRT FP16 engine。** 在 Orin 上直接用 `.pth` + PyTorch 跑，這張表不成立，會慢很多：
+> Roboflow 在 Orin NX 上量到 ONNX 只有 TensorRT 的 1/4；有使用者回報在 Orin Nano 上沒用 GPU 時一張要 1 秒以上。
 
 GFLOPs 是實測值；Nano 8GB 的單張時間是推估值（每秒約做到 2.3~3.0 TOPS，再加約 3 ms 前後處理）：
 
