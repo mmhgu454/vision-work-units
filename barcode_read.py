@@ -97,7 +97,9 @@ def _candidates(gray: np.ndarray, top: int = CANDIDATES_PER_KERNEL) -> list:
     for kernel in CANDIDATE_KERNELS:
         mask = cv2.morphologyEx(stripes, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, kernel))
         mask = cv2.dilate(cv2.erode(mask, None, iterations=3), None, iterations=3)
-        cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        # RETR_LIST 連內層輪廓也取：白標籤貼在深色紙箱上時，標籤邊緣常被標成一整圈，
+        # 只取最外層（RETR_EXTERNAL）的話，圈內的條碼會被當成洞略過。
+        cnts, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
         rects += [cv2.minAreaRect(c) for c in sorted(cnts, key=cv2.contourArea, reverse=True)[:top]]
     return rects
 
