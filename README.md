@@ -12,6 +12,7 @@
 | `fit_check.py` | 判斷指定位置放不放得下箱子 | numpy + cv2 |
 | `pallet_stack.py` | 判斷棧板各位置堆了幾層、下一箱該放哪 | numpy |
 | `barcode_read.py` | 拍條碼、讀出數值（task4，sample） | numpy + cv2 + pyzbar |
+| `read_barcode_image.py` | task4 單檔版：只吃圖檔、參數寫死，可以直接給別人用 | numpy + cv2 + pyzbar |
 
 > 來源：從一個貨物堆疊的視覺專案拆出來。原始碼的行號引用（`src/…`、`vision_engine.py:…`）
 > 指的是那個專案，不在這個 repo 裡。

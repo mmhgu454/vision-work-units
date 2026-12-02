@@ -46,6 +46,7 @@ $PY -c "import pyrealsense2 as rs; print([d.get_info(rs.camera_info.name) + ' US
 | task2 擺放位置檢查 | `$PY run_live.py --task 2 --preview …` | 4 |
 | task3 量紙箱尺寸 | `$PY run_live.py --task 3 --preview …` | 5 |
 | task4 讀條碼 | `$PY run_live.py --task 4 --preview` | 6 |
+| 只讀照片裡的條碼（單檔版，可以給別人） | `$PY read_barcode_image.py 照片.png` | 6 |
 | 拿存好的資料重跑（不用相機） | `$PY run_live.py --replay fixtures/` | 7 |
 | 跑自動測試（不用相機） | `$PY -m pytest tests -q` | 8 |
 
@@ -196,7 +197,7 @@ $PY run_live.py --task 4 --preview
 **怎麼拍才讀得到**
 - 條碼對準畫面中央的**十字**，旁邊會顯示距離。**變綠色（20~25 cm）再按 SPACE。**
 - 太遠：條碼太小，像素不夠。太近：失焦（D435 彩色鏡頭是定焦的）。
-- 條碼歪斜（在平面上旋轉）、條碼不在畫面正中央，都沒關係，只要整條都在畫面裡。
+- 條碼歪斜（在平面上旋轉，連直立也可以）、條碼不在畫面正中央，都沒關係，只要整條都在畫面裡。
 - 斜著看（相機沒正對標籤）：輕微可以，明顯斜的常讀不到。盡量正對。
 - 讀到的數值一定是對的（實測零誤判）；讀不到就重拍。
 - D455 讀不到這種細的 Code128，請用 D435。
@@ -211,6 +212,23 @@ $PY run_live.py --task 4 -n 3                          # 不開視窗，連讀 3
 ```
 
 需要 `pyzbar` 套件和系統的 `libzbar0`，缺的話程式一啟動就會報錯並告訴你要裝什麼。
+
+**給別人用的單檔版：`read_barcode_image.py`**
+
+只要這一個檔案就能讀照片，不需要 repo 裡的其他程式，也沒有任何選項：
+
+```bash
+python read_barcode_image.py 照片.png               # 也可以一次給多張、或 資料夾/*.png
+```
+
+每張印一行：讀到就印內容，讀不到印「讀不到」。對方要先裝：
+
+| 要裝的 | 指令 |
+|---|---|
+| Python 套件 | `pip install numpy opencv-python pyzbar` |
+| 系統函式庫（Ubuntu） | `sudo apt install libzbar0` |
+
+演算法跟 `barcode_read.py` 一樣（有測試保證兩邊結果一致），改參數的話兩邊都要改。
 
 ---
 

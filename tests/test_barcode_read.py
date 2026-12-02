@@ -48,6 +48,21 @@ def test_斜放的條碼靠轉正讀得到():
     assert [c.text for c in br.read_barcodes(tilted)] == [EXPECTED]
 
 
+def test_直立的條碼靠轉90度讀得到且框換回原圖座標():
+    img = make_ean13_image(DIGITS)
+    up = cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)          # 480x640 -> 640x480，條變成水平
+    assert br._read_candidates(cv2.cvtColor(up, cv2.COLOR_BGR2GRAY)) == []   # 只靠第 1 段讀不到
+    (code,) = br.read_barcodes(up)
+    assert code.text == EXPECTED
+    H, W = up.shape[:2]
+    assert code.corners[:, 0].min() >= -5 and code.corners[:, 0].max() <= W + 5
+    assert code.corners[:, 1].min() >= -5 and code.corners[:, 1].max() <= H + 5
+    cx, cy = code.corners.mean(axis=0)
+    assert abs(cx - W / 2) < W * 0.15 and abs(cy - H / 2) < H * 0.15
+    xs, ys = np.ptp(code.corners[:, 0]), np.ptp(code.corners[:, 1])
+    assert ys > xs                                          # 框也是直立的
+
+
 def test_中心距離取中位數並忽略無效深度():
     pc = np.zeros((100, 100, 3), np.float32)
     pc[40:60, 40:60, 2] = 0.23

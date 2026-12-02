@@ -8,11 +8,15 @@ barcode_read.py — task4：拍 barcode、讀出數值（sample）
 不退回 OpenCV 的 cv2.barcode：實拍 Code128 時它會把密條碼硬解成隨機的 UPC_A 數字，
 讀錯比讀不到更糟。
 
-前處理（依序，讀到就停）：
-    1. 原圖直接解
-    2. 整張放大 2 倍 + Otsu 二值化
-    3. 找條碼候選區（水平梯度強的長條，大小兩種範圍各取前 8 塊）→ 依傾角轉正 → 放大 3 倍
-       → Otsu / 銳化 + Otsu
+流程（依序，讀到就停）：
+    1. 找條碼候選區（單一方向邊緣強的區域，橫向閉運算連成塊，大小兩種範圍各取前 8 塊）
+       → 依傾角轉正 → 放大 3 倍 → Otsu / 銳化 + Otsu
+    2. 整張轉 90° 再做一次 1：閉運算是橫向的，條碼直立時會跟旁邊的文字黏成一塊，
+       轉 90° 等於改用直向的閉運算
+    3. 原圖整張直接解（備援：QR 等 2D 碼、條紋粗到超過閉運算範圍的大條碼）
+    實拍 159 張（D435 147 + 手臂相機 12）沒有一張是 3 先讀到的，所以放最後，
+    平常讀得到時不花這段時間。舊版的「整張放大 2 倍 + Otsu」拿掉了：它讀到的
+    D435 照片幾乎都能被 1 讀到（147 張只少 1 張），卻要多花 34~64 ms。
 
 實拍限制（D435 1080p，15 字元 Code128 實測）：
     - 距離 20~25 cm 讀得最穩。更遠也讀過（每條模組約 1.5 px），但不穩；
@@ -59,12 +63,11 @@ class Barcode(NamedTuple):
 
 # --------------------------------------------------------------------- 解碼器
 
-def _decode(img: np.ndarray, scale: float = 1.0) -> List[Barcode]:
+def _decode(img: np.ndarray) -> List[Barcode]:
     out = []
     for r in pyzbar.decode(img):
-        pts = np.array([(p.x, p.y) for p in r.polygon], dtype=np.float32) / scale
-        out.append(Barcode(r.data.decode("utf-8", errors="replace"), r.type,
-                           pts.astype(np.int32)))
+        pts = np.array([(p.x, p.y) for p in r.polygon], dtype=np.int32)
+        out.append(Barcode(r.data.decode("utf-8", errors="replace"), r.type, pts))
     return out
 
 
@@ -131,18 +134,26 @@ def _decode_candidate(gray: np.ndarray, rect) -> List[Barcode]:
     return []
 
 
+def _read_candidates(gray: np.ndarray) -> List[Barcode]:
+    """逐一試候選區，讀到第一個就停。"""
+    for rect in _candidates(gray):
+        codes = _decode_candidate(gray, rect)
+        if codes:
+            return codes
+    return []
+
+
 def read_barcodes(color_img: np.ndarray) -> List[Barcode]:
     """讀出影像裡所有條碼。讀不到回傳空 list。同一內容只留一筆。"""
     gray = cv2.cvtColor(color_img, cv2.COLOR_BGR2GRAY) if color_img.ndim == 3 else color_img
-    codes = _decode(gray)
+    codes = _read_candidates(gray)
     if not codes:
-        big = cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
-        codes = _decode(_otsu(big), scale=2.0)
+        # 順時針轉 90°（無損）：原圖 (x, y) -> 轉後 (H-1-y, x)，框的座標要換回來
+        H = gray.shape[0]
+        codes = [c._replace(corners=np.stack([c.corners[:, 1], H - 1 - c.corners[:, 0]], axis=1))
+                 for c in _read_candidates(cv2.rotate(gray, cv2.ROTATE_90_CLOCKWISE))]
     if not codes:
-        for rect in _candidates(gray):
-            codes = _decode_candidate(gray, rect)
-            if codes:
-                break
+        codes = _decode(gray)
     seen, uniq = set(), []
     for c in codes:
         if (c.text, c.kind) not in seen:
