@@ -5,16 +5,16 @@ bench.py — 量 RF-DETR 的算力需求（FLOPs / TOPS）與實際速度
 不需要相機，跑一次約 1~2 分鐘。量三件事：
 
 1. 算力：一張圖要多少 GFLOPs、參數量。
-2. 速度：三種跑法（eager / jit-fp32 / jit-fp16）各自的
+2. 速度：三種跑法（eager / fp32 / fp16）各自的
      - 純模型前向（GPU 上算模型本身花多久）
-     - 端到端 predict()（含前處理：縮圖、正規化；後處理：挑框）
+     - 端到端 predict()（含前處理：縮圖、正規化；後處理：挑框），live.py 用的就是這個
 3. 換算：要跑 N FPS 需要多少有效 TOPS；這張卡實際跑出多少有效 TOPS。
 
 用法
 ----
 $PY fire_ext_live/bench.py                       # 預設：Medium、原始權重、batch 1
 $PY fire_ext_live/bench.py --iters 500           # 量久一點，數字更穩
-$PY fire_ext_live/bench.py --modes jit-fp16      # 只量一種
+$PY fire_ext_live/bench.py --modes fp16          # 只量一種
 $PY fire_ext_live/bench.py --json out.json       # 結果另存 JSON
 $PY fire_ext_live/bench.py --peak-tops 100       # 已知硬體標稱算力時，順便算使用率
 """
@@ -34,7 +34,6 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 
-MODES = ("eager", "jit-fp32", "jit-fp16")
 TARGET_FPS = (5, 10, 15, 30, 60)
 
 
@@ -73,7 +72,8 @@ def bench_mode(model, mode, args, frame):
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
 
-    net, dtype = common.optimize(model, mode, batch_size=args.batch)
+    predictor = common.make_predictor(model, mode, batch_size=args.batch)
+    net, dtype = common.forward_module(predictor)
     res = model.model.resolution
     x = torch.randn(args.batch, 3, res, res, device=device, dtype=dtype)
 
@@ -82,16 +82,11 @@ def bench_mode(model, mode, args, frame):
             net(x)
 
     def e2e():
-        model.predict([frame] * args.batch if args.batch > 1 else frame, threshold=0.5)
-
-    def e2e_fast():
-        common.fast_predict(model, frame, threshold=0.5)
+        common.predict(predictor, [frame] * args.batch if args.batch > 1 else frame, threshold=0.5)
 
     r = {"mode": mode,
          "forward": summarize(time_loop(fwd, device, args.warmup, args.iters)),
          "e2e": summarize(time_loop(e2e, device, args.warmup, args.iters))}
-    if args.batch == 1:
-        r["e2e_fast"] = summarize(time_loop(e2e_fast, device, args.warmup, args.iters))
     if str(device).startswith("cuda"):
         r["peak_mem_mb"] = torch.cuda.max_memory_allocated() / 2**20
     return r
@@ -103,7 +98,7 @@ def main(argv=None):
     ap.add_argument("--model", default="RFDETRMedium", choices=common.MODEL_CLASSES)
     ap.add_argument("--num-classes", type=int, help="自訓權重才要填")
     ap.add_argument("--device", choices=("cuda", "cpu"), help="預設：有 GPU 就用 GPU")
-    ap.add_argument("--modes", nargs="+", default=list(MODES), choices=MODES)
+    ap.add_argument("--modes", nargs="+", default=list(common.MODES), choices=common.MODES)
     ap.add_argument("--batch", type=int, default=1)
     ap.add_argument("--frame-size", default="1920x1080",
                     help="端到端測試用的相機畫面大小 WxH（影響前處理時間，預設 1920x1080 = D435 彩色最高解析度）")
@@ -119,8 +114,8 @@ def main(argv=None):
 
     model = common.load_model(args.weights, args.model, args.num_classes, args.device)
     device = model.model.device
-    if args.device == "cpu" and "jit-fp16" in args.modes:
-        args.modes.remove("jit-fp16")   # CPU 不支援 fp16 的大部分 kernel
+    if args.device == "cpu" and "fp16" in args.modes:
+        args.modes.remove("fp16")   # CPU 不支援 fp16 的大部分 kernel
 
     fc = common.count_flops(model, batch_size=1)
     gflops = fc.total / 1e9
@@ -132,7 +127,9 @@ def main(argv=None):
           f"分類 head 輸出 {model.model.model.class_embed.out_features}")
     print(f"權重      {args.weights or common.default_weights()}")
     dev_name = torch.cuda.get_device_name(0) if str(device).startswith("cuda") else "CPU"
-    print(f"裝置      {dev_name}   torch {torch.__version__}")
+    from importlib.metadata import version
+    rfdetr_version = version("rfdetr")
+    print(f"裝置      {dev_name}   torch {torch.__version__}   rfdetr {rfdetr_version}")
     print("-" * 66)
     print(f"參數量    {params_m:.2f} M")
     print(f"算力      {gflops:.2f} GFLOPs / 張（1 乘加 = 2 FLOPs）")
@@ -154,8 +151,6 @@ def main(argv=None):
     print("=" * 66)
     print(f"速度（batch {args.batch}，{args.iters} 次；e2e 輸入 {w}x{h}）")
     hdr = f"{'跑法':<10s}{'前向 ms':>9s}{'p95':>7s}{'FPS':>7s}{'有效TOPS':>9s}  │{'e2e ms':>8s}{'p95':>7s}{'FPS':>7s}"
-    if args.batch == 1:
-        hdr += f"  │{'快速e2e':>8s}{'FPS':>7s}"
     if results and "peak_mem_mb" in results[0]:
         hdr += f"{'顯存MB':>8s}"
     print(hdr)
@@ -165,21 +160,18 @@ def main(argv=None):
         r["effective_tops"] = eff
         line = (f"{r['mode']:<10s}{f['mean_ms']:9.2f}{f['p95_ms']:7.2f}{f['fps'] * args.batch:7.1f}"
                 f"{eff:9.2f}  │{e['mean_ms']:8.2f}{e['p95_ms']:7.2f}{e['fps'] * args.batch:7.1f}")
-        if "e2e_fast" in r:
-            line += f"  │{r['e2e_fast']['mean_ms']:8.2f}{r['e2e_fast']['fps']:7.1f}"
         if "peak_mem_mb" in r:
             line += f"{r['peak_mem_mb']:8.0f}"
         if args.peak_tops:
             r["utilization"] = eff / args.peak_tops
             line += f"   使用率 {r['utilization'] * 100:.1f}%"
         print(line)
-    print("  前向 = 只算模型；e2e = rfdetr 原本的 model.predict()（前處理在 CPU）；")
-    print("  快速e2e = common.fast_predict()（前處理在 GPU，live.py 預設用這個），接近實際上線的速度。")
+    print("  前向 = 只算模型；e2e = 整條 predict()（含前後處理，live.py 用的就是這個），接近實際上線的速度。")
     print("  FPS 是一張接一張跑的結果（沒有平行管線）。筆電 GPU 受溫度/電源模式影響，插電再量。")
 
     if args.json:
         out = {"model": args.model, "weights": str(args.weights or common.default_weights()),
-               "device": dev_name, "torch": torch.__version__,
+               "device": dev_name, "torch": torch.__version__, "rfdetr": rfdetr_version,
                "resolution": model.model.resolution, "class_head_out": model.model.model.class_embed.out_features,
                "batch": args.batch, "frame_size": [w, h], "iters": args.iters,
                "params_m": params_m, "gflops": gflops,

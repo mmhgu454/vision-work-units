@@ -1,0 +1,10 @@
+# 接真實相機與模型時才需要（run_live.py、realsense_source.py、rfdetr_detector.py、fire_ext_live/）。
+# 鎖定檔指令見 README〈安裝〉。torch 一定要從 PyTorch 的 cu128 index 裝，版號寫死 +cu128，
+# 少了 --extra-index-url 會直接解析失敗，而不是安靜地裝成別的建置。
+-r requirements.in
+torch==2.9.1+cu128
+torchvision==0.24.1+cu128
+rfdetr[onnx]==1.12.1
+pyrealsense2>=2.54,<2.57    # 2.56.5 用 D435（韌體 5.17）實測過
+joblib>=1.3               # pallet_stack.py 的 SVR 優先度評分
+scikit-learn==1.7.2       # 跟 model/pallet_svr_model.joblib 存檔時的版本一致（pickle 換版本可能讀不了）

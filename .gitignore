@@ -14,3 +14,6 @@ __pycache__/
 .vscode/
 .idea/
 .DS_Store
+
+# 本 repo 的 Python 環境（從 requirements-hardware.txt 重建，不進版控）
+.venv/

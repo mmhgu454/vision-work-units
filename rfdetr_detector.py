@@ -27,6 +27,12 @@ DEFAULT_WEIGHTS = Path(__file__).resolve().parent / "model" / "checkpoint_0702.p
 DEFAULT_CONF_THRES = 0.5        # 對齊 src/config.py 的 MODEL_CFG.conf_thres
 TARGET_CLASSES = (0, 1, 2)      # 0: pallet, 1: top, 2: face
 
+# rfdetr 1.12 的 predict() 預設縮圖不做反鋸齒（antialias=False）；1.6 會做。
+# 本專案的權重都是舊版 rfdetr 訓練的，官方說明這類權重要開 True。
+# 實測 fixtures/png 13 張：開 True 與 1.6 的結果一致（座標差 < 1 px），
+# 不開的話有 3~5 張圖會多一個或少一個 0.6~0.7 分的框。
+ANTIALIAS = True
+
 
 def rot90_boxes(boxes, img_h: int, img_w: int, k: int) -> np.ndarray:
     """把一批 xyxy 框旋轉 k 次 90 度（正值逆時針，對應 np.rot90）。"""
@@ -68,7 +74,8 @@ class RFDETRDetector:
         upright = np.rot90(color_img, k=self.view_rot_k).copy()
 
         # 2. 推論（等同 src/stage4/task1.py 的 get_prediction）
-        predictions = self.model.predict(upright, confidence=self.conf_thres)
+        predictions = self.model.predict(upright, threshold=self.conf_thres,
+                                         antialias=ANTIALIAS, include_source_image=False)
         boxes = predictions.xyxy
         scores = predictions.confidence
         labels = predictions.class_id
@@ -84,7 +91,9 @@ class RFDETRDetector:
 
 
 DEFAULT_PERSON_WEIGHTS = Path(__file__).resolve().parent / "model" / "person-nano.pth"
-PERSON_PREDICT_CONF = 0.8      # 對齊 task1.get_peoples_detect
+# 原本對齊 task1.get_peoples_detect 有一個 predict_conf=0.8，但它傳給 rfdetr 的參數名
+# （confidence=）rfdetr 根本不認，一直沒有生效；實際起作用的是下面的 0.6。
+# 升 rfdetr 1.12 時拿掉，直接用 0.6 當門檻，行為不變。
 PERSON_SCORE_MIN = 0.6
 PERSON_CLASS_ID = 1
 
@@ -98,12 +107,10 @@ class RFDETRPeopleDetector:
     """
 
     def __init__(self, weights=DEFAULT_PERSON_WEIGHTS, view_rot_k: int = 1,
-                 predict_conf: float = PERSON_PREDICT_CONF,
                  score_min: float = PERSON_SCORE_MIN,
                  class_id: int = PERSON_CLASS_ID):
         from rfdetr import RFDETRNano
         self.view_rot_k = view_rot_k
-        self.predict_conf = predict_conf
         self.score_min = score_min
         self.class_id = class_id
         logger.info("載入人員模型 %s ...", weights)
@@ -111,9 +118,12 @@ class RFDETRPeopleDetector:
 
     def __call__(self, color_img: np.ndarray):
         upright = np.rot90(color_img, k=self.view_rot_k).copy()
-        predictions = self.model.predict(upright, confidence=self.predict_conf)
+        predictions = self.model.predict(upright, threshold=self.score_min,
+                                         antialias=ANTIALIAS, include_source_image=False)
         boxes, scores, labels = (predictions.xyxy, predictions.confidence,
                                  predictions.class_id)
+        # rfdetr 的門檻是「大於」，原本這裡是「大於等於」：剛好 0.6 分的框以前會留、現在不會，
+        # 浮點分數剛好等於 0.6 的機率可以忽略。
         mask = (scores >= self.score_min) & (labels == self.class_id)
         boxes, scores = boxes[mask], scores[mask]
 

@@ -24,11 +24,40 @@
 
 ## 安裝
 
-```bash
-python -m venv .venv && source .venv/bin/activate
+用 [uv](https://docs.astral.sh/uv/) 在 repo 底下建一個 `.venv/`（不進版控）。在 repo 根目錄執行：
 
-pip install -r requirements.txt            # 用單元、跑測試（numpy + cv2 + pytest）
-pip install -r requirements-hardware.txt   # 再加上相機與模型（會拉進 torch，約 1.7 GB）
+```bash
+uv venv --python /usr/bin/python3.10 --system-site-packages .venv
+
+# 只用單元、跑測試（numpy + cv2 + pytest）
+uv pip install --python .venv/bin/python -r requirements.txt
+
+# 或：再加上相機與模型（torch 2.9.1+cu128、rfdetr 1.12.1，裝完約 7 GB）
+uv pip install --python .venv/bin/python -r requirements-hardware.txt \
+  --extra-index-url https://download.pytorch.org/whl/cu128 --index-strategy unsafe-best-match
+```
+
+- 第二條後面兩個參數**不能省**。torch 的 GPU 版只放在 PyTorch 自己的下載站，少了 `--extra-index-url`
+  會直接報錯找不到 `torch==2.9.1+cu128`。少了 `--index-strategy`，uv 會把 numpy 之類的套件也只從
+  PyTorch 的下載站找，那邊版本不齊，可能裝不起來。
+- numpy 鎖在 **1.26.4**（不用 2.x）：要部署的 IPC 可能只能用 numpy 2 以下，開發機跟著用同一版。
+  opencv 因此停在 4.11（4.12 起要求 numpy 2）。
+- 下載中途斷線（例如 `pypi.nvidia.com ... operation timed out`）就重跑同一條，已經下載的不會重抓。
+
+裝完確認 GPU 有抓到、套件是從 `.venv` 來的：
+
+```bash
+env -u PYTHONPATH .venv/bin/python -c "import torch, numpy; print(torch.__version__, torch.cuda.is_available()); print(numpy.__version__, numpy.__file__)"
+```
+
+要看到 `2.9.1+cu128 True`，numpy 是 `1.26.4`、路徑在 `.venv/` 底下。
+
+要改套件版本時，改 `requirements.in` 或 `requirements-hardware.in`（只寫直接用到的套件），再重產鎖定檔：
+
+```bash
+uv pip compile requirements.in -o requirements.txt --python /usr/bin/python3.10
+uv pip compile requirements-hardware.in -o requirements-hardware.txt --python /usr/bin/python3.10 \
+  --extra-index-url https://download.pytorch.org/whl/cu128 --index-strategy unsafe-best-match
 ```
 
 只想用某一個量測單元的話，連 venv 都不用開——那是一個只依賴 numpy 的 `.py` 檔，
@@ -38,11 +67,13 @@ pip install -r requirements-hardware.txt   # 再加上相機與模型（會拉�
 
 ## 30 秒上手
 
-下面與後文的 `$PY` 是「裝好套件的那個 Python」。gt-1 這台用：
+下面與後文的 `$PY` 是「裝好套件的那個 Python」，也就是〈安裝〉建的 `.venv`：
 
 ```bash
-PY="env -u PYTHONPATH ../fgo/.fgovenv/bin/python"
+PY="env -u PYTHONPATH .venv/bin/python"
 ```
+
+`env -u PYTHONPATH` 是把 shell 自動帶進來的 ROS 路徑拿掉，避免拿到錯的套件版本。
 
 ```bash
 # 跑測試（不需要相機、不需要模型，1.5 秒）
@@ -313,7 +344,7 @@ result = combine_measurements(results)   # 長寬高各取中位數再比對 →
 | `pallet_stack.py`（task1 堆疊判定） | `numpy` | 41 MB |
 | `pallet_stack.py` 的 **SVR 優先度評分** | 追加 `joblib scikit-learn` | +48 MB |
 | `realsense_source.py`（RealSense 取幀） | `pyrealsense2` | 32 MB |
-| `rfdetr_detector.py`（RF-DETR 偵測） | `rfdetr`（會拉進 torch） | **1.7 GB** |
+| `rfdetr_detector.py`（RF-DETR 偵測） | `rfdetr`（會拉進 torch） | **約 7 GB**（含 CUDA） |
 | `viz.py`（畫圖） | `opencv-python` | 79 MB |
 | 跑測試 | 追加 `pytest` | 小 |
 
@@ -324,9 +355,11 @@ result = combine_measurements(results)   # 長寬高各取中位數再比對 →
 # 最小：只要 task3 的量測
 pip install numpy
 
-# 完整的現場環境
-pip install numpy opencv-python pyrealsense2 rfdetr joblib scikit-learn pytest
+# 完整的現場環境：照〈安裝〉用 requirements-hardware.txt 裝（版本都鎖好了）
 ```
+
+`rfdetr_detector.py` 對應 **rfdetr 1.12**（`predict(threshold=..., antialias=True)`）。搬到別的專案時，
+rfdetr 版本要 1.12 以上；`antialias=True` 不能拿掉，原因見檔案開頭 `ANTIALIAS` 的註解。
 
 模型權重（`model/checkpoint_0702.pth`、`person-nano.pth`、`pallet_svr_model.joblib`）
 不在版控裡，要另外取得。
@@ -422,6 +455,6 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest tests -q
 ```
 
 **Q: 我沒有 RealSense 相機，測試跑得起來嗎？**
-可以。`pip install -r requirements.txt` 之後 `pytest tests -q`，
+可以。照〈安裝〉只裝 `requirements.txt`，之後 `$PY -m pytest tests -q`，
 需要 `pyrealsense2` 的那幾個會自動跳過（102 passed, 3 skipped），
 三個量測單元的測試全部照跑。

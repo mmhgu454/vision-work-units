@@ -26,14 +26,22 @@ def test_FLOPs計數器_conv是2倍乘加():
     assert fc.total == 2 * (16 * 16) * 8 * (3 * 3 * 3)
 
 
+def test_FLOPs計數器_Linear加ReLU合併的op也要算到():
+    a, w, bias = torch.randn(10, 64), torch.randn(64, 32), torch.randn(32)
+    with torch.no_grad(), common.FlopCounter() as fc:
+        torch.ops.aten._addmm_activation(bias, a, w)
+    assert fc.total == 2 * 10 * 64 * 32
+
+
 def test_畫框不會因為類別過濾或空結果出錯():
     img = np.zeros((100, 200, 3), np.uint8)
     det = SimpleNamespace(xyxy=np.array([[10, 20, 50, 60.]]), class_id=np.array([1]),
-                          confidence=np.array([0.9]))
-    out = live.draw(img.copy(), det, lambda i: "person", None, ["hud"])
+                          confidence=np.array([0.9]), data={"class_name": np.array(["person"])})
+    out = live.draw(img.copy(), det, None, ["hud"])
     assert out.any()
-    empty = SimpleNamespace(xyxy=np.zeros((0, 4)), class_id=np.zeros(0, int), confidence=np.zeros(0))
-    live.draw(img.copy(), empty, lambda i: "x", {"person"}, [])
+    assert not live.draw(img.copy(), det, {"chair"}, []).any()      # 過濾掉就不畫
+    empty = SimpleNamespace(xyxy=np.zeros((0, 4)), class_id=np.zeros(0, int), confidence=np.zeros(0), data={})
+    live.draw(img.copy(), empty, {"person"}, [])
 
 
 def test_權重路徑打錯要報錯而不是去下載(tmp_path):
@@ -49,19 +57,21 @@ def test_Medium算力約78GFLOPs_CPU也數得到attention():
 
 
 @pytest.mark.skipif(not any(p.exists() for p in common.WEIGHT_CANDIDATES), reason="沒有 rf-detr-medium.pth")
-def test_fast_predict與rfdetr原本的predict結果相同():
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="fp16 要 GPU")
+def test_fp16_predictor與eager結果接近():
+    """live.py 預設的 fp16 編譯版，框要跟沒編譯的 fp32 差不多（防止編譯或半精度把結果弄壞）。"""
     import cv2
     png = sorted((common.REPO / "fixtures" / "png").glob("*.png"))
     if not png:
         pytest.skip("沒有 fixtures/png 可以當測試圖")
     rgb = cv2.cvtColor(cv2.imread(str(png[0])), cv2.COLOR_BGR2RGB)
-    m = common.load_model()          # eager fp32，兩邊同精度才能比
-    a = m.predict(rgb, threshold=0.3)
-    b = common.fast_predict(m, rgb, threshold=0.3)
+    m = common.load_model()
+    a = common.predict(common.make_predictor(m, "eager"), rgb, threshold=0.3)
+    b = common.predict(common.make_predictor(m, "fp16"), rgb, threshold=0.3)
     assert len(a) == len(b) > 0
     np.testing.assert_array_equal(a.class_id, b.class_id)
-    np.testing.assert_allclose(a.xyxy, b.xyxy, atol=1.0)       # 1 像素內
-    np.testing.assert_allclose(a.confidence, b.confidence, atol=1e-3)
+    np.testing.assert_allclose(a.xyxy, b.xyxy, atol=3.0)        # 半精度，3 像素內
+    np.testing.assert_allclose(a.confidence, b.confidence, atol=0.02)
 
 
 def test_infer_fps_節流_30fps相機設15就只推一半():

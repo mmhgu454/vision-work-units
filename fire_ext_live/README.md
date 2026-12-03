@@ -8,14 +8,16 @@
 > **這裡所有實測都是直接用 `.pth` 在 PyTorch 裡跑的，沒有轉成 ONNX 或 TensorRT。**
 > 轉成 TensorRT 會更快；Orin 上的推估則是以 TensorRT FP16 為前提，在 Orin 上直接用 `.pth` 跑會慢很多。
 
-> 類別數不影響這些數字：分類 head 只佔一點點。實測 91 類 78.53 GFLOPs、4 類 78.46 GFLOPs，差 0.09%。
+> 類別數不影響這些數字：分類 head 只佔一點點。實測 91 類和 4 類只差 0.09%。
 > 等滅火器權重訓練好，換上去數字幾乎一樣。
 
 下面的 `$PY` 指的是：
 
 ```bash
-PY="env -u PYTHONPATH ../fgo/.fgovenv/bin/python"
+PY="env -u PYTHONPATH .venv/bin/python"
 ```
+
+環境怎麼裝見 repo 根目錄 README 的〈安裝〉（rfdetr 1.12.1、torch 2.9.1+cu128）。
 
 指令都在 repo 根目錄下執行。權重會自動依序找 `model/rf-detr-medium.pth`、`../fgo/model_training/rf-detr-medium.pth`，
 都沒有就用 `--weights` 指定。
@@ -39,7 +41,7 @@ $PY fire_ext_live/bench.py
 | 有效 TOPS | 這張卡實際做到的算力 |
 
 **選硬體時要注意：** 規格表上的 TOPS 是理論最大值，實際通常只用得到 20~50%。
-所以表上寫「30 FPS → 2.36 TOPS」，買硬體時標稱值要抓 2~5 倍（約 5~12 TOPS）。
+所以表上寫「30 FPS → 2.35 TOPS」，買硬體時標稱值要抓 2~5 倍（約 5~12 TOPS）。
 另外很多邊緣裝置的 TOPS 是 **INT8** 數字，要把模型量化成 INT8 才拿得到。
 
 常用選項：
@@ -53,34 +55,44 @@ $PY fire_ext_live/bench.py --peak-tops 100      # 填硬體標稱 TOPS，順便�
 
 ### 這台（gt-1，RTX 5060 Laptop）的結果
 
-2026-11-13 量的，**`.pth` + PyTorch（沒有轉 ONNX / TensorRT）**，batch 1，D435 彩色 1920x1080，
-200 次平均（筆電每次量會差 10~15%）。jit 是 rfdetr 的 `optimize_for_inference()`（`torch.jit.trace`），
-還是在 PyTorch 裡跑。轉成 TensorRT 會更快：
+2026-12-03 量的，rfdetr 1.12.1、torch 2.9.1，**`.pth` + PyTorch（沒有轉 ONNX / TensorRT）**，batch 1，
+輸入是 1920x1080 的畫面，200 次平均（筆電每次量會差 10~15%）。fp32 / fp16 是 rfdetr 的 `model.inference()`
+編譯過的版本（TorchScript + CUDA graph），還是在 PyTorch 裡跑。轉成 TensorRT 會更快：
 
-| 跑法 | 只算模型 | rfdetr 原本的 predict() | 快速 predict（live.py 用這個） |
-|---|---|---|---|
-| eager（沒優化） | 15.0 ms / 67 FPS | 38.8 ms / 26 FPS | 16.8 ms / 60 FPS |
-| jit-fp32 | 14.0 ms / 72 FPS | 38.7 ms / 26 FPS | 15.2 ms / 66 FPS |
-| jit-fp16（最快） | 7.4 ms / 135 FPS | 28.0 ms / 36 FPS | **8.9 ms / 113 FPS** |
+| 跑法 | 只算模型 | 整條 predict()（live.py 用這個） |
+|---|---|---|
+| eager（沒編譯） | 14.5 ms / 69 FPS | 18.1 ms / 55 FPS |
+| fp32 | 13.1 ms / 77 FPS | 16.6 ms / 60 FPS |
+| fp16（最快） | 6.7 ms / 149 FPS | **10.6 ms / 94 FPS** |
 
-- 參數量 33.7 M，**78.5 GFLOPs / 張**（模型固定把畫面縮成 576x576 再算，所以相機開 720p 還是 1080p，這個數字都不會變）
-- 要跑 30 FPS → 需要 **2.36 TOPS 有效算力**；60 FPS → 4.71 TOPS
-- 接 D435 1080p@30 實測：**29.1 FPS**（已經是相機上限），每張推論 8.6 ms
+- 參數量 33.7 M，**78.3 GFLOPs / 張**（模型固定把畫面縮成 576x576 再算，所以相機開 720p 還是 1080p，這個數字都不會變）
+- 要跑 30 FPS → 需要 **2.35 TOPS 有效算力**；60 FPS → 4.70 TOPS
+- 接 D435 1080p@30：rfdetr 1.6 時實測 **29.1 FPS**（已經是相機上限）。1.12 還沒接相機重測，
+  但單張 10.6 ms 遠低於相機一幀的 33 ms，預期一樣是相機上限
 
-**為什麼要另外寫一個「快速 predict」：** rfdetr 原本的 `predict()` 在 CPU 上把整張 1080p 圖轉成 float（約 14 ms），
-接著又把整張圖掃一遍檢查數值（約 7 ms），光這兩步就是模型本身的 3 倍。`common.fast_predict()` 把原圖直接丟上 GPU，
-在 GPU 上做完這些事，框出來的結果跟原本一樣（有測試對答案）。想比較原本的寫法，加 `--rfdetr-predict`。
+**相機改成背景取幀**：原本是取一幀、推論一張、再取下一幀，兩邊互相等，1080p 只跑得到 18 FPS。
 
-**相機也改成背景取幀**：原本是取一幀、推論一張、再取下一幀，兩邊互相等，1080p 只跑得到 18 FPS。
+### 從 rfdetr 1.6 升到 1.12 改了什麼
+
+- **predict() 快很多**：1.6 的 `predict()` 在 CPU 上轉型和檢查整張 1080p 圖，fp16 整條要 28 ms，
+  當時自己寫了一個在 GPU 上做前處理的 `fast_predict()`（8.9 ms）。1.12 官方已經改善到 10.6 ms，
+  只差 2 ms，所以拿掉自己寫的版本，改用官方的，不再依賴 rfdetr 內部的私有寫法。
+- **縮圖要開 `antialias=True`**：1.12 的 `predict()` 預設縮圖不做反鋸齒，1.6 會做。
+  舊版訓練的權重不開的話，13 張測試圖裡有 3~5 張會多一個或少一個 0.6~0.7 分的框；開了就跟 1.6 一致
+  （座標差不到 1 像素）。`common.predict()` 已經固定帶上。**之後轉 TensorRT、自己寫前處理時也要用反鋸齒縮圖**，
+  rfdetr 官方匯出的前處理工具預設是不開的。
+- **算力 78.5 → 78.3 GFLOPs**：1.12 把 encoder 裡一個預測框的小網路改成只算挑出來的 300 個候選，少了 0.3%。
+- 跑法名稱改成 `eager` / `fp32` / `fp16`（原本是 `eager` / `jit-fp32` / `jit-fp16`）。
 
 ### 換到 Jetson Orin 會怎樣
 
-**算力需求不會變。** 78.5 GFLOPs / 張是模型本身決定的，跟硬體無關。
+**算力需求不會變。** 78.3 GFLOPs / 張是模型本身決定的，跟硬體無關。
 會變的是「硬體能發揮出幾成」，所以不能直接拿規格表上的 TOPS 來比：
 
 - 規格表寫的 TOPS 是 **INT8、稀疏（sparse）** 的數字。用 FP16 跑的話，實際能用的大約只有標稱值的 1/4
 - 同一個模型，換 TensorRT 跑會比 PyTorch 快很多：Roboflow 在 Orin NX 上量到 ONNX 11 → TensorRT 44 FPS
-- Orin 的 ARM CPU 比這台筆電弱很多，**前處理一定要放在 GPU 上做**（用 `fast_predict`），不然光前處理就會拖垮 FPS
+- Orin 的 ARM CPU 比這台筆電弱很多，**前處理（轉型、縮圖、正規化）一定要放在 GPU 上做**，不然光前處理就會拖垮 FPS。
+  轉 TensorRT 之後前處理要自己寫，記得縮圖要開反鋸齒（見上面〈從 rfdetr 1.6 升到 1.12 改了什麼〉）
 
 Medium、1080p@30 FPS、TensorRT FP16 時預估的 GPU 負載：
 
@@ -103,8 +115,8 @@ GFLOPs 是實測值；Nano 8GB 的單張時間是推估值（每秒約做到 2.3
 
 | 模型 | 輸入 | GFLOPs | 單張（估） | 推論 30 張/秒 | 15 張/秒 | 10 張/秒 |
 |---|---|---|---|---|---|---|
-| Medium | 576 | 78.5 | 30~37 ms | ❌ 90~110% | ✅ 45~55% | ✅ 30~37% |
-| Small | 512 | 59.6 | 23~29 ms | ❌ 70~87% | ✅ 35~44% | ✅ 23~29% |
+| Medium | 576 | 78.3 | 30~37 ms | ❌ 90~110% | ✅ 45~55% | ✅ 30~37% |
+| Small | 512 | 59.4 | 23~29 ms | ❌ 70~87% | ✅ 35~44% | ✅ 23~29% |
 | Nano | 384 | 31.8 | 14~17 ms | ✅ 42~51% | ✅ 21~26% | ✅ 14~17% |
 
 **負載只看「每秒推論幾張」，跟相機 FPS 無關**，所以用 `live.py --infer-fps 15` 就能把 Medium 壓到 55% 以下。
@@ -148,7 +160,7 @@ $PY fire_ext_live/live.py --infer-fps 15      # 相機照樣 30 FPS，每秒只�
 |---|---|
 | `q` / `ESC` | 離開 |
 | `SPACE` | 暫停 / 繼續；圖片資料夾模式是「下一張」 |
-| `m` | 切換 eager → jit-fp32 → jit-fp16（會卡幾秒），直接比較速度 |
+| `m` | 切換 eager → fp32 → fp16（會卡幾秒），直接比較速度 |
 | `[` / `]` | 門檻降低 / 提高 0.05 |
 | `s` | 存目前畫面到 `fire_ext_live/snapshots/` |
 
@@ -170,8 +182,8 @@ $PY fire_ext_live/bench.py --weights model/<滅火器權重>.pth --num-classes <
 $PY -m pytest fire_ext_live -q
 ```
 
-驗證 FLOPs 計數器的算法正確（拿已知答案的 Linear / Conv 對答案）、畫框不會出錯、
-Medium 的總量落在 78 GFLOPs 左右、快速 predict 跟原本的 predict() 框出來的結果一樣、
+驗證 FLOPs 計數器的算法正確（拿已知答案的 Linear / Conv / Linear+ReLU 對答案）、畫框不會出錯、
+Medium 的總量落在 78 GFLOPs 左右、fp16 編譯版跟沒編譯的 fp32 框出來的結果差不多、
 `--infer-fps` 的節流和佔用比例算得對。不需要相機。
 
 ## 檔案
@@ -180,5 +192,5 @@ Medium 的總量落在 78 GFLOPs 左右、快速 predict 跟原本的 predict() 
 |---|---|
 | `bench.py` | 功能 1 |
 | `live.py` | 功能 2 |
-| `common.py` | 載模型、數 FLOPs、快速 predict，兩邊共用 |
+| `common.py` | 載模型、建 predictor、數 FLOPs，兩邊共用 |
 | `test_common.py` | 測試 |

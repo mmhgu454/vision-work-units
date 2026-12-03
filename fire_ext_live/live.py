@@ -18,7 +18,7 @@ $PY fire_ext_live/live.py --infer-fps 15           # 相機照樣 30 FPS，每�
 ----
   q / ESC   離開
   SPACE     暫停 / 繼續（圖片資料夾：下一張）
-  m         切換跑法 eager → jit-fp32 → jit-fp16（切換時會卡幾秒）
+  m         切換跑法 eager → fp32 → fp16（切換時會卡幾秒）
   [ / ]     門檻 -0.05 / +0.05
   s         存目前畫面到 fire_ext_live/snapshots/
 
@@ -41,7 +41,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 
-MODES = ("eager", "jit-fp32", "jit-fp16")
+MODES = common.MODES
 SNAP_DIR = common.HERE / "snapshots"
 IMG_EXT = {".jpg", ".jpeg", ".png", ".bmp"}
 
@@ -154,13 +154,6 @@ def open_source(args):
 
 # ------------------------------------------------------------------ 畫圖
 
-def class_namer(model):
-    """原始 COCO 權重的 class_id 是 COCO 的 id（1~90，中間有跳號）；自訓權重是 0 起算的索引。"""
-    if getattr(model.model, "class_names", None):
-        names = list(model.model.class_names)
-        return lambda i: names[i] if 0 <= i < len(names) else str(i)
-    from rfdetr.assets.coco_classes import COCO_CLASSES
-    return lambda i: COCO_CLASSES.get(int(i), str(i))
 
 
 def color_of(i):
@@ -168,9 +161,11 @@ def color_of(i):
     return tuple(int(v) for v in rng.integers(64, 256, 3))
 
 
-def draw(img, det, name_of, keep, hud):
-    for (x1, y1, x2, y2), cid, sc in zip(det.xyxy.astype(int), det.class_id, det.confidence):
-        name = name_of(cid)
+def draw(img, det, keep, hud):
+    """類別名稱直接用 rfdetr 1.12 附在結果裡的 det.data["class_name"]（COCO 與自訓權重都有）。"""
+    names = getattr(det, "data", {}).get("class_name", det.class_id)
+    for (x1, y1, x2, y2), cid, sc, name in zip(det.xyxy.astype(int), det.class_id, det.confidence, names):
+        name = str(name)
         if keep and name not in keep:
             continue
         c = color_of(cid)
@@ -239,7 +234,7 @@ def main(argv=None):
     ap.add_argument("--weights", help="權重路徑（預設：原始 COCO 的 rf-detr-medium.pth）")
     ap.add_argument("--model", default="RFDETRMedium", choices=common.MODEL_CLASSES)
     ap.add_argument("--num-classes", type=int, help="自訓權重才要填")
-    ap.add_argument("--mode", default="jit-fp16", choices=MODES, help="起始跑法（預設 jit-fp16，最快）")
+    ap.add_argument("--mode", default="fp16", choices=MODES, help="起始跑法（預設 fp16，最快）")
     ap.add_argument("--threshold", type=float, default=0.5)
     ap.add_argument("--classes", nargs="+", help="只畫這些類別名稱")
     ap.add_argument("--width", type=int, default=1920, help="取幀寬（D435 彩色最高 1920x1080@30）")
@@ -247,16 +242,13 @@ def main(argv=None):
     ap.add_argument("--fps", type=int, default=30, help="RealSense 取幀 FPS")
     ap.add_argument("--infer-fps", type=float, default=0,
                     help="每秒最多推論幾張，例如 15（0 = 每一幀都推論，預設）。畫面照樣用相機的 FPS 更新")
-    ap.add_argument("--rfdetr-predict", action="store_true",
-                    help="改用 rfdetr 原本的 predict()（前處理在 CPU，1080p 慢約 20 ms），比較用")
     args = ap.parse_args(argv)
 
     import torch
     model = common.load_model(args.weights, args.model, args.num_classes)
-    name_of = class_namer(model)
     keep = set(args.classes) if args.classes else None
     mode = args.mode
-    common.optimize(model, mode)
+    predictor = common.make_predictor(model, mode)
     cuda = str(model.model.device).startswith("cuda")
 
     src = open_source(args)
@@ -278,10 +270,7 @@ def main(argv=None):
                 if det is None or throttle.due(time.perf_counter()):
                     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
                     t0 = time.perf_counter()
-                    if args.rfdetr_predict:
-                        det = model.predict(rgb, threshold=args.threshold)
-                    else:
-                        det = common.fast_predict(model, rgb, threshold=args.threshold)
+                    det = common.predict(predictor, rgb, threshold=args.threshold)
                     if cuda:
                         torch.cuda.synchronize()
                     t1 = time.perf_counter()
@@ -292,11 +281,11 @@ def main(argv=None):
                 loop_t.append(now)
                 fps = (len(loop_t) - 1) / (loop_t[-1] - loop_t[0]) if len(loop_t) > 1 else 0.0
                 cap = f"{args.infer_fps:g}" if args.infer_fps > 0 else "every frame"
-                hud = [f"{args.model} {mode}{' (rfdetr predict)' if args.rfdetr_predict else ''}",
+                hud = [f"{args.model} {mode}",
                        f"predict {np.mean(model_ms):5.1f} ms  ({1000 / np.mean(model_ms):5.1f} FPS max)",
                        f"camera {fps:5.1f} FPS   infer {busy.rate(now):5.1f} FPS (cap {cap})",
                        f"busy {busy.ratio(now) * 100:4.0f}%   thr {args.threshold:.2f}   n={len(det)}"]
-                shown = draw(bgr.copy(), det, name_of, keep, hud)
+                shown = draw(bgr.copy(), det, keep, hud)
             view = shown
             if paused:
                 view = shown.copy()
@@ -315,7 +304,8 @@ def main(argv=None):
             elif key == ord("m"):
                 mode = MODES[(MODES.index(mode) + 1) % len(MODES)]
                 print(f"切換成 {mode} ...", flush=True)
-                common.optimize(model, mode)
+                predictor = None                     # 先放掉舊的，顯存才不會同時佔兩份
+                predictor = common.make_predictor(model, mode)
                 model_ms.clear()
                 loop_t.clear()
                 busy = BusyMeter()

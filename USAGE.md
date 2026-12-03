@@ -17,11 +17,11 @@ cd vision-work-units
 **2. 設定要用哪個 Python**（每開一個新的終端機視窗做一次）
 
 ```bash
-PY="env -u PYTHONPATH ../fgo/.fgovenv/bin/python"
+PY="env -u PYTHONPATH .venv/bin/python"
 ```
 
 之後指令裡的 `$PY` 就是指它。
-- `../fgo/.fgovenv` 是 gt-1 這台機器上已經裝好全部套件的環境。換機器就換成你自己的環境路徑。
+- `.venv` 是 repo 底下自己的環境。還沒有的話，照 [README.md](README.md)〈安裝〉建一次就好。
 - `env -u PYTHONPATH` 是把 shell 自動帶進來的 ROS 路徑拿掉，避免拿到錯的套件版本。
 
 **3. 確認相機有接上**

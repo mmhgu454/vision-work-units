@@ -1,8 +1,8 @@
 """
 common.py — 滅火器即時偵測：載模型、算 FLOPs 的共用工具
 
-bench.py（量算力與速度）和 live.py（即時畫面）都從這裡載模型，
-確保兩邊量到的是同一個東西。
+bench.py（量算力與速度）和 live.py（即時畫面）都從這裡載模型、建 predictor，
+確保兩邊量到的是同一個東西。對應 rfdetr 1.12。
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ def default_weights() -> Path:
 
 def load_model(weights=None, model_cls="RFDETRMedium", num_classes=None, device=None):
     """
-    回傳 rfdetr 模型物件（還沒 optimize）。
+    回傳 rfdetr 模型物件。推論要再用 make_predictor() 建 predictor。
 
     num_classes : None = 用權重自帶的類別數（原始權重就是 COCO）。
                   換成自己訓練的權重時要填訓練時的類別數。
@@ -60,56 +60,38 @@ def load_model(weights=None, model_cls="RFDETRMedium", num_classes=None, device=
     return getattr(rfdetr, model_cls)(**kw)
 
 
-def optimize(model, mode: str, batch_size: int = 1):
+#: 跑法。eager = 不編譯的 PyTorch；fp32 / fp16 = rfdetr 1.12 的 model.inference() 編譯過的版本
+#: （CUDA 上是 TorchScript + CUDA graph，CPU 上是 TorchScript）。
+MODES = ("eager", "fp32", "fp16")
+
+#: rfdetr 1.12 的 predict() 預設縮圖不做反鋸齒，1.6 會做。舊版訓練的權重（含原始 COCO 權重）要開，
+#: 見 rfdetr_detector.ANTIALIAS 的實測說明。
+ANTIALIAS = True
+
+
+def make_predictor(model, mode: str, batch_size: int = 1):
     """
-    mode:
-      eager      — 原生 PyTorch，沒做任何優化（model.predict 預設就是這個）
-      jit-fp32   — rfdetr 官方的 optimize_for_inference（torch.jit.trace）
-      jit-fp16   — 同上，半精度
-    回傳實際跑前向的 nn.Module 與它吃的 dtype。
+    回傳 rfdetr 1.12 的 RFDETRInference：一份獨立的權重副本，原本的 model 不受影響。
+    換跑法就重建一個，舊的丟掉即可釋放顯存。fp32/fp16 第一次建要 1~3 秒（編譯）。
     """
     if mode == "eager":
-        model.remove_optimized_model()
-        net = model.model.model.eval()
-        return net, torch.float32
-    dtype = DTYPES[mode.split("-")[1]]
-    model.optimize_for_inference(compile=True, batch_size=batch_size, dtype=dtype)
-    return model.model.inference_model, dtype
+        return model.inference(compile=False)
+    return model.inference(compile=True, batch_size=batch_size, dtype=DTYPES[mode])
 
 
-def fast_predict(model, rgb: "np.ndarray", threshold: float = 0.5):
+def predict(predictor, images, threshold: float = 0.5):
+    """統一的推論入口：帶上 antialias，且不在結果裡附原圖（省記憶體）。"""
+    return predictor.predict(images, threshold=threshold, antialias=ANTIALIAS, include_source_image=False)
+
+
+def forward_module(predictor):
     """
-    與 model.predict(rgb, threshold) 結果相同，但前處理改在 GPU 上做。
-
-    rfdetr 的 predict() 在 CPU 上把整張圖轉成 float（1080p 約 14 ms），
-    再全圖檢查一次「有沒有 >1 的值」（約 7 ms）——兩項加起來是模型本身的 3 倍。
-    這裡改成把 uint8 原圖直接上傳（6 MB），轉型、縮圖、正規化都在 GPU 上做，
-    運算順序與 predict() 相同（先 /255 → resize → normalize），所以框一樣。
-
-    rgb : (H, W, 3) uint8，RGB 順序。
+    predictor 裡實際跑前向的 nn.Module 與它吃的 dtype，只給 bench.py 量「純模型前向」用。
+    rfdetr 沒有公開這個入口，這裡讀的是私有屬性；升版改名的話會在這裡直接 AttributeError，
+    不會安靜地量錯東西。
     """
-    import supervision as sv
-    import torchvision.transforms.functional as F
-
-    m = model.model
-    h, w = rgb.shape[:2]
-    if model._is_optimized_for_inference:
-        net, dtype = m.inference_model, model._optimized_dtype
-    else:
-        net, dtype = m.model.eval(), torch.float32
-    with torch.no_grad():
-        x = torch.from_numpy(rgb).to(m.device, non_blocking=True)
-        x = x.permute(2, 0, 1).float().div_(255)
-        x = F.resize(x, (m.resolution, m.resolution))
-        x = F.normalize(x, model.means, model.stds)
-        out = net(x[None].to(dtype))
-        if isinstance(out, tuple):
-            out = {"pred_logits": out[1], "pred_boxes": out[0]}
-        r = m.postprocess(out, target_sizes=torch.tensor([(h, w)], device=m.device))[0]
-    keep = r["scores"] > threshold
-    return sv.Detections(xyxy=r["boxes"][keep].float().cpu().numpy(),
-                         confidence=r["scores"][keep].float().cpu().numpy(),
-                         class_id=r["labels"][keep].cpu().numpy())
+    native = predictor._native_model
+    return native.model.inference_model, native._optimized_dtype
 
 
 class FlopCounter(TorchDispatchMode):
@@ -133,6 +115,11 @@ class FlopCounter(TorchDispatchMode):
         packet = func._overloadpacket
         if packet in flop_registry:
             self.by_op[str(packet)] += flop_registry[packet](*args, **kwargs, out_val=out)
+        elif packet is torch.ops.aten._addmm_activation:
+            # torch 2.9 會把「Linear + ReLU/GELU」合成這一個 op，公式表沒有它，
+            # 不補的話 Medium 會少算約 1.5 GFLOPs。乘加量與 addmm 相同：2 × M × K × N。
+            (m, k), n = args[1].shape, args[2].shape[1]
+            self.by_op["aten.addmm"] += 2 * m * k * n
         else:
             self.uncounted[str(packet)] += 1
         return out
@@ -144,20 +131,20 @@ class FlopCounter(TorchDispatchMode):
 
 def count_flops(model, batch_size: int = 1) -> FlopCounter:
     """
-    用 export 模式（與部署時相同的計算圖）跑一次，回傳 FlopCounter。
-
+    用 export 模式（與部署時相同的計算圖）在模型副本上跑一次，回傳 FlopCounter。
     attention 強制走 math 實作（拆成矩陣乘法）再數：不同裝置會派到不同的
     attention kernel，CPU 那個不在公式表裡，會漏掉約 14 GFLOPs。
     運算量本身與用哪個 kernel 無關，所以這樣數在任何裝置上都一樣。
     """
+    import copy
     from torch.nn.attention import SDPBackend, sdpa_kernel
-    model.optimize_for_inference(compile=False)
-    net = model.model.inference_model
+    device = model.model.device
+    net = copy.deepcopy(model.model.model).to(device).eval()   # 1.12 的基底模型平常放在 CPU
+    net.export()
     res = model.model.resolution
-    x = torch.randn(batch_size, 3, res, res, device=model.model.device)
+    x = torch.randn(batch_size, 3, res, res, device=device)
     with torch.no_grad(), sdpa_kernel(SDPBackend.MATH), FlopCounter() as fc:
         net(x)
-    model.remove_optimized_model()
     return fc
 
 
