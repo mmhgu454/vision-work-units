@@ -48,10 +48,13 @@ def test_斜放的條碼靠轉正讀得到():
     assert [c.text for c in br.read_barcodes(tilted)] == [EXPECTED]
 
 
-def test_直立的條碼靠轉90度讀得到且框換回原圖座標():
-    img = make_ean13_image(DIGITS)
+def test_直立的條碼靠直向閉運算讀得到且框在原圖範圍內():
+    # bar_h=60：條碼夠扁長才會被當成候選區（預設 200 高的合成條碼長寬比不到 2，
+    # 只會被最後的「整張直接解」讀到，測不到候選區這段）
+    img = make_ean13_image(DIGITS, bar_h=60)
     up = cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)          # 480x640 -> 640x480，條變成水平
-    assert br._read_candidates(cv2.cvtColor(up, cv2.COLOR_BGR2GRAY)) == []   # 只靠第 1 段讀不到
+    # 是候選區那段讀到的，不是靠最後的整張直接解
+    assert [c.text for c in br._read_candidates(cv2.cvtColor(up, cv2.COLOR_BGR2GRAY))] == [EXPECTED]
     (code,) = br.read_barcodes(up)
     assert code.text == EXPECTED
     H, W = up.shape[:2]

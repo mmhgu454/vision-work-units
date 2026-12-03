@@ -25,10 +25,11 @@ Python 套件（pip / uv 安裝）：
 演算法（依序，讀到就停）
 ------------------------
 1. 找條碼候選區：Scharr 算水平/垂直邊緣，取 | |gx|-|gy| |（單一方向邊緣強的地方），
-   平滑 + Otsu 二值化，用兩種橫向矩形做閉運算把條紋連成塊，每種取面積最大的 8 塊。
+   平滑 + Otsu 二值化，用兩種大小的矩形做閉運算把條紋連成塊：先橫向（條紋直立的條碼），
+   讀不到再直向（條碼直立時，橫向閉運算會把條碼跟旁邊文字黏在一起）。
+   每種取「夠長、夠扁長」的區塊中面積最大的 8 塊，幾乎重疊的只留一塊。
    每塊依傾角轉正、往外留邊、放大 3 倍，先試 Otsu 二值化、再試銳化 + Otsu，丟給 zbar。
-2. 整張轉 90° 再做一次 1（條碼直立時，橫向閉運算會把條碼跟旁邊文字黏在一起）。
-3. 原圖整張直接給 zbar（備援：QR 等 2D 碼、很大的條碼）。
+2. 原圖整張直接給 zbar（備援：QR 等 2D 碼、很大的條碼）。
 
 實拍限制
 --------
@@ -58,6 +59,8 @@ CANDIDATES_PER_KERNEL = 8
 #: 候選區長邊至少幾 px、長邊至少是短邊的幾倍，才當成條碼。
 MIN_LENGTH_PX = 60
 MIN_ASPECT = 2.0
+#: 兩個候選區重疊比例（交集 / 聯集）超過這個值就當成同一塊，只解一次。
+DUPLICATE_IOU = 0.8
 #: 轉正時往外留邊（長邊方向、短邊方向的倍數）與放大倍率。
 PAD_LONG, PAD_SHORT = 1.3, 2.2
 UPSCALE = 3
@@ -78,27 +81,46 @@ def _zbar(img):
     return [(r.data.decode("utf-8", errors="replace"), r.type) for r in pyzbar.decode(img)]
 
 
+def _barcode_shaped(rect):
+    w, h = max(rect[1]), min(rect[1])
+    return w >= MIN_LENGTH_PX and w >= MIN_ASPECT * h
+
+
+def _iou(a, b):
+    kind, pts = cv2.rotatedRectangleIntersection(a, b)
+    if kind == cv2.INTERSECT_NONE or pts is None:
+        return 0.0
+    inter = cv2.contourArea(cv2.convexHull(pts))
+    union = a[1][0] * a[1][1] + b[1][0] * b[1][1] - inter
+    return inter / union if union > 0 else 0.0
+
+
 def _candidates(gray):
+    """逐一產生候選區（cv2.minAreaRect）。梯度只算一次，先用橫向閉運算、再用直向閉運算。"""
     gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=-1)
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=-1)
-    grad = cv2.blur(cv2.convertScaleAbs(cv2.subtract(np.abs(gx), np.abs(gy))), (9, 9))
-    stripes = _otsu(grad)
-    rects = []
-    for kernel in CANDIDATE_KERNELS:
-        mask = cv2.morphologyEx(stripes, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, kernel))
-        mask = cv2.dilate(cv2.erode(mask, None, iterations=3), None, iterations=3)
-        # RETR_LIST：標籤邊緣圍成一圈時，圈內的條碼也要取到
-        cnts, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-        rects += [cv2.minAreaRect(c) for c in sorted(cnts, key=cv2.contourArea, reverse=True)[:CANDIDATES_PER_KERNEL]]
-    return rects
+    stripes = _otsu(cv2.blur(cv2.convertScaleAbs(cv2.subtract(np.abs(gx), np.abs(gy))), (9, 9)))
+    seen = []
+    for transpose in (False, True):   # 直向閉運算：條碼直立時，橫向閉運算會跟旁邊文字黏在一起
+        for kw, kh in CANDIDATE_KERNELS:
+            kernel = (kh, kw) if transpose else (kw, kh)
+            mask = cv2.morphologyEx(stripes, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, kernel))
+            mask = cv2.dilate(cv2.erode(mask, None, iterations=3), None, iterations=3)
+            # RETR_LIST：標籤邊緣圍成一圈時，圈內的條碼也要取到
+            cnts, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+            # 先篩形狀再取前幾塊：不像條碼的大塊不佔名額
+            shaped = [r for r in map(cv2.minAreaRect, sorted(cnts, key=cv2.contourArea, reverse=True))
+                      if _barcode_shaped(r)]
+            for r in shaped[:CANDIDATES_PER_KERNEL]:
+                if all(_iou(r, u) < DUPLICATE_IOU for u in seen):   # 幾乎重疊的只留第一個
+                    seen.append(r)
+                    yield r
 
 
 def _deskew(gray, rect):
     (cx, cy), (w, h), ang = rect
     if w < h:
         w, h, ang = h, w, ang - 90
-    if w < MIN_LENGTH_PX or w < MIN_ASPECT * h:
-        return None
     W, H, k = int(w * PAD_LONG), int(h * PAD_SHORT), UPSCALE
     M = cv2.getRotationMatrix2D((cx, cy), ang, k)
     M[0, 2] += W * k / 2 - cx
@@ -109,8 +131,6 @@ def _deskew(gray, rect):
 def _read_candidates(gray):
     for rect in _candidates(gray):
         roi = _deskew(gray, rect)
-        if roi is None:
-            continue
         for prep in (_otsu, lambda r: _otsu(_sharpen(r))):
             codes = _zbar(prep(roi))
             if codes:
@@ -121,9 +141,7 @@ def _read_candidates(gray):
 def read_barcodes(img):
     """img：BGR 或灰階影像。回傳 [(內容, 種類), ...]，同一內容只留一筆；讀不到回傳 []。"""
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
-    codes = (_read_candidates(gray)
-             or _read_candidates(cv2.rotate(gray, cv2.ROTATE_90_CLOCKWISE))
-             or _zbar(gray))
+    codes = _read_candidates(gray) or _zbar(gray)
     return list(dict.fromkeys(codes))
 
 

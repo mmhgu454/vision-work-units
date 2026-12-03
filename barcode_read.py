@@ -9,14 +9,14 @@ barcode_read.py — task4：拍 barcode、讀出數值（sample）
 讀錯比讀不到更糟。
 
 流程（依序，讀到就停）：
-    1. 找條碼候選區（單一方向邊緣強的區域，橫向閉運算連成塊，大小兩種範圍各取前 8 塊）
-       → 依傾角轉正 → 放大 3 倍 → Otsu / 銳化 + Otsu
-    2. 整張轉 90° 再做一次 1：閉運算是橫向的，條碼直立時會跟旁邊的文字黏成一塊，
-       轉 90° 等於改用直向的閉運算
-    3. 原圖整張直接解（備援：QR 等 2D 碼、條紋粗到超過閉運算範圍的大條碼）
-    實拍 159 張（D435 147 + 手臂相機 12）沒有一張是 3 先讀到的，所以放最後，
+    1. 找條碼候選區（單一方向邊緣強的區域，順著條碼長邊做閉運算連成塊，大小兩種範圍各取
+       「夠長、夠扁長」的前 8 塊，幾乎重疊的只留一塊）→ 依傾角轉正 → 放大 3 倍
+       → Otsu / 銳化 + Otsu。先找條紋直立的（橫向閉運算），讀不到再找條紋橫躺的
+       （直向閉運算；條碼直立時用橫向閉運算會跟旁邊文字黏成一塊）。梯度只算一次。
+    2. 原圖整張直接解（備援：QR 等 2D 碼、條紋粗到超過閉運算範圍的大條碼）
+    實拍 159 張（D435 147 + 手臂相機 12）沒有一張是 2 先讀到的，所以放最後，
     平常讀得到時不花這段時間。舊版的「整張放大 2 倍 + Otsu」拿掉了：它讀到的
-    D435 照片幾乎都能被 1 讀到（147 張只少 1 張），卻要多花 34~64 ms。
+    D435 照片幾乎都能被候選區讀到（147 張只少 1 張），卻要多花 34~64 ms。
 
 實拍限制（D435 1080p，15 字元 Code128 實測）：
     - 距離 20~25 cm 讀得最穩。更遠也讀過（每條模組約 1.5 px），但不穩；
@@ -85,35 +85,69 @@ def _sharpen(gray: np.ndarray) -> np.ndarray:
 #: 小的 15x3 不會黏到相鄰文字列。兩種都試、各取前 8 塊，實拍 147 張讀對 63 -> 88、讀錯仍為 0。
 CANDIDATE_KERNELS = ((31, 7), (15, 3))
 CANDIDATES_PER_KERNEL = 8
+#: 候選區長邊至少幾 px、長邊至少是短邊的幾倍，才當成條碼。
+MIN_LENGTH_PX = 60
+MIN_ASPECT = 2.0
+#: 兩個候選區重疊比例（交集 / 聯集）超過這個值就當成同一塊，只解一次。
+#: 刻意訂得嚴：小範圍閉運算的框常落在大範圍框裡面，那種要留著，因為它解得到大框解不到的。
+DUPLICATE_IOU = 0.8
 
 
-def _candidates(gray: np.ndarray, top: int = CANDIDATES_PER_KERNEL) -> list:
+def _barcode_shaped(rect) -> bool:
+    """候選區夠長、夠扁長才像 1D 條碼。"""
+    w, h = max(rect[1]), min(rect[1])
+    return w >= MIN_LENGTH_PX and w >= MIN_ASPECT * h
+
+
+def _iou(a, b) -> float:
+    """兩個旋轉矩形的交集 / 聯集。"""
+    kind, pts = cv2.rotatedRectangleIntersection(a, b)
+    if kind == cv2.INTERSECT_NONE or pts is None:
+        return 0.0
+    inter = cv2.contourArea(cv2.convexHull(pts))
+    union = a[1][0] * a[1][1] + b[1][0] * b[1][1] - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _candidates(gray: np.ndarray, top: int = CANDIDATES_PER_KERNEL):
     """
-    找 1D 條碼候選區，回傳 cv2.minAreaRect 列表：每種閉運算範圍各取面積最大的 top 塊。
-    條碼的特徵是「垂直條紋」：水平梯度強、垂直梯度弱，閉運算把條紋連成一塊。
+    找 1D 條碼候選區，逐一產生 cv2.minAreaRect。條碼的特徵是「單一方向的條紋」：
+    | |gx| - |gy| | 大的地方（只有一個方向邊緣強），平滑後 Otsu 二值化。梯度只算一次，
+    再用兩種方向的閉運算把條紋連成一塊：
+        橫向閉運算：條紋直立的條碼
+        直向閉運算：條紋橫躺的條碼（條碼直立時用橫向閉運算會跟旁邊文字黏成一塊）。
+        等於舊版「整張轉 90° 再找一次」，但不用重算梯度。
+    每個方向、每種閉運算範圍各取「形狀像條碼」的區塊中面積最大的 top 塊，跟前面幾乎重疊的略過。
+    用 generator：橫向的先試，讀到就停，平常不用做直向那一半。
+    （試過兩個方向各自用 max(|gx|-|gy|, 0) / max(|gy|-|gx|, 0)：D435 147 張多 4 少 4、
+    讀不到的照片更慢，所以維持取絕對值。）
     """
     gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=-1)
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=-1)
-    grad = cv2.blur(cv2.convertScaleAbs(cv2.subtract(np.abs(gx), np.abs(gy))), (9, 9))
-    stripes = _otsu(grad)
-    rects = []
-    for kernel in CANDIDATE_KERNELS:
-        mask = cv2.morphologyEx(stripes, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, kernel))
-        mask = cv2.dilate(cv2.erode(mask, None, iterations=3), None, iterations=3)
-        # RETR_LIST 連內層輪廓也取：白標籤貼在深色紙箱上時，標籤邊緣常被標成一整圈，
-        # 只取最外層（RETR_EXTERNAL）的話，圈內的條碼會被當成洞略過。
-        cnts, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-        rects += [cv2.minAreaRect(c) for c in sorted(cnts, key=cv2.contourArea, reverse=True)[:top]]
-    return rects
+    stripes = _otsu(cv2.blur(cv2.convertScaleAbs(cv2.subtract(np.abs(gx), np.abs(gy))), (9, 9)))
+    seen = []
+    for transpose in (False, True):
+        for kw, kh in CANDIDATE_KERNELS:
+            kernel = (kh, kw) if transpose else (kw, kh)
+            mask = cv2.morphologyEx(stripes, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, kernel))
+            mask = cv2.dilate(cv2.erode(mask, None, iterations=3), None, iterations=3)
+            # RETR_LIST 連內層輪廓也取：白標籤貼在深色紙箱上時，標籤邊緣常被標成一整圈，
+            # 只取最外層（RETR_EXTERNAL）的話，圈內的條碼會被當成洞略過。
+            cnts, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+            # 先篩形狀再取前 top 塊：不像條碼的大塊（膠帶印字、紙箱圖示）不佔名額
+            shaped = [r for r in map(cv2.minAreaRect, sorted(cnts, key=cv2.contourArea, reverse=True))
+                      if _barcode_shaped(r)]
+            for r in shaped[:top]:
+                if all(_iou(r, u) < DUPLICATE_IOU for u in seen):
+                    seen.append(r)
+                    yield r
 
 
-def _deskew(gray: np.ndarray, rect, k: float):
-    """把候選區轉正、往外留邊、放大 k 倍。候選區不像條碼（太小或不夠扁長）回傳 None。"""
+def _deskew(gray: np.ndarray, rect, k: float) -> np.ndarray:
+    """把候選區轉正、往外留邊、放大 k 倍。"""
     (cx, cy), (w, h), ang = rect
     if w < h:
         w, h, ang = h, w, ang - 90
-    if w < 60 or w < 2 * h:
-        return None
     W, H = int(w * 1.3), int(h * 2.2)
     M = cv2.getRotationMatrix2D((cx, cy), ang, k)
     M[0, 2] += W * k / 2 - cx
@@ -124,8 +158,6 @@ def _deskew(gray: np.ndarray, rect, k: float):
 def _decode_candidate(gray: np.ndarray, rect) -> List[Barcode]:
     """轉正後解碼。框直接用候選區的旋轉矩形（解碼器在二值化圖上常只回傳一條線）。"""
     roi = _deskew(gray, rect, k=3)
-    if roi is None:
-        return []
     for prep in (_otsu, lambda r: _otsu(_sharpen(r))):
         codes = _decode(prep(roi))
         if codes:
@@ -147,11 +179,6 @@ def read_barcodes(color_img: np.ndarray) -> List[Barcode]:
     """讀出影像裡所有條碼。讀不到回傳空 list。同一內容只留一筆。"""
     gray = cv2.cvtColor(color_img, cv2.COLOR_BGR2GRAY) if color_img.ndim == 3 else color_img
     codes = _read_candidates(gray)
-    if not codes:
-        # 順時針轉 90°（無損）：原圖 (x, y) -> 轉後 (H-1-y, x)，框的座標要換回來
-        H = gray.shape[0]
-        codes = [c._replace(corners=np.stack([c.corners[:, 1], H - 1 - c.corners[:, 0]], axis=1))
-                 for c in _read_candidates(cv2.rotate(gray, cv2.ROTATE_90_CLOCKWISE))]
     if not codes:
         codes = _decode(gray)
     seen, uniq = set(), []
