@@ -337,7 +337,7 @@ result = combine_measurements(results)   # 長寬高各取中位數再比對 →
 
 **每個單元的相依不一樣，差距很大。** 只要量紙箱尺寸的話不需要裝 torch。
 
-| 要用什麼 | `pip install` | 體積 |
+| 要用什麼 | 要裝的套件 | 體積 |
 |---|---|---|
 | `box_measure.py`（task3 量測） | `numpy` | 41 MB |
 | `fit_check.py`（task2 擺放檢查） | `numpy opencv-python` | 120 MB |
@@ -446,15 +446,16 @@ rfdetr 版本要 1.12 以上；`antialias=True` 不能拿掉，原因見檔案�
 多箱子時才會現形。偵測器與單元的 `view_rot_k` 不一致會直接拋 `ContractError`。
 
 **Q: `pytest` 還沒開始跑就崩潰？**
-你的環境裡有壞掉的 pytest 外掛被自動載入了。常見於裝了 ROS 的機器——
-`/opt/ros/humble` 的 `launch_pytest` 缺 `lark`，會讓 pytest 在收集測試前就死掉。
-用獨立的 venv 通常就沒事；如果 python 是系統 python 的 symlink 而繞不開，加上環境變數停用外掛自動載入：
+ROS 的 pytest 外掛被自動載入了。裝了 ROS 的機器，shell 會自動把 `/opt/ros/humble` 塞進 `PYTHONPATH`，
+而且**不管開哪個 venv 都會帶著**；裡面的外掛跟新版 pytest 不相容，會在收集測試前就報錯
+（例如 `Argument(s) {'path'} are declared in the hookimpl but can not be found in the hookspec`）。
+用 `$PY`（開頭有 `env -u PYTHONPATH`）跑就沒事：
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest tests -q
+$PY -m pytest tests -q
 ```
 
 **Q: 我沒有 RealSense 相機，測試跑得起來嗎？**
 可以。照〈安裝〉只裝 `requirements.txt`，之後 `$PY -m pytest tests -q`，
-需要 `pyrealsense2` 的那幾個會自動跳過（102 passed, 3 skipped），
+需要 `pyrealsense2`（取幀）和 `joblib`（SVR 評分）的那幾個會自動跳過（122 passed, 5 skipped），
 三個量測單元的測試全部照跑。
