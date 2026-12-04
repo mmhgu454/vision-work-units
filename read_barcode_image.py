@@ -13,14 +13,33 @@ python read_barcode_image.py 資料夾/*.png
 
 需要的套件
 ----------
-Python 套件（pip / uv 安裝）：
-    numpy
-    opencv-python        # import cv2
-    pyzbar               # 條碼解碼器
-系統函式庫（pyzbar 會用到）：
-    Ubuntu / Debian：sudo apt install libzbar0
-    macOS：brew install zbar
-    Windows：pyzbar 的 wheel 已內含 zbar，不用另外裝
+搬到別台設備只要這一個檔案，加上下面三樣東西。
+
+1. Python 3.8 以上（實測 3.10）
+
+2. Python 套件，三個：
+       numpy
+       opencv-python        # import cv2；沒有螢幕的設備可改裝 opencv-python-headless
+       pyzbar               # 條碼解碼器
+   numpy 和 opencv 的版本要搭配，二選一：
+       numpy<2  就要配  opencv-python<4.12（4.12 起要求 numpy 2）
+       numpy>=2 配新版 opencv 都可以
+   安裝（numpy<2 的組合）：
+       pip install "numpy<2" "opencv-python<4.12" pyzbar
+   實測過、結果一樣的組合（Python 3.10）：
+       numpy 1.26.4 + opencv-python 4.11.0 + pyzbar 0.1.9
+       numpy 2.2.6  + opencv-python 4.10.0 + pyzbar 0.1.9
+
+3. 系統的 zbar 函式庫（pyzbar 實際解碼靠它）：
+       Ubuntu / Debian：sudo apt install libzbar0
+       macOS：brew install zbar
+       Windows：pyzbar 的 wheel 已內含 zbar，不用另外裝；
+                若 import 時說找不到 DLL，要裝 Visual C++ 2013 可轉散發套件
+
+裝完確認（三行都沒出錯就是裝好了）：
+    python -c "import numpy; print('numpy', numpy.__version__)"
+    python -c "import cv2; print('opencv', cv2.__version__)"
+    python -c "from pyzbar import pyzbar; print('pyzbar OK')"
 
 演算法（依序，讀到就停）
 ------------------------
@@ -48,7 +67,8 @@ try:
 except ImportError as e:   # 沒裝 pyzbar，或裝了但找不到系統的 zbar 函式庫
     sys.exit(f"需要 pyzbar：{e}\n"
              "  pip install pyzbar\n"
-             "  Ubuntu 另外要：sudo apt install libzbar0")
+             "  另外要系統的 zbar：Ubuntu 用 sudo apt install libzbar0、macOS 用 brew install zbar\n"
+             "  （細節見本檔開頭「需要的套件」）")
 
 # ------------------------------------------------------------------ 參數（寫死）
 
