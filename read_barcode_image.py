@@ -80,7 +80,8 @@ CANDIDATES_PER_KERNEL = 8
 MIN_LENGTH_PX = 60
 MIN_ASPECT = 2.0
 #: 兩個候選區重疊比例（交集 / 聯集）超過這個值就當成同一塊，只解一次。
-DUPLICATE_IOU = 0.8
+#: 只去掉幾乎一模一樣的：差一點點的兩塊也可能一塊解得出、一塊解不出。
+DUPLICATE_IOU = 0.95
 #: 轉正時往外留邊（長邊方向、短邊方向的倍數）與放大倍率。
 PAD_LONG, PAD_SHORT = 1.3, 2.2
 UPSCALE = 3
